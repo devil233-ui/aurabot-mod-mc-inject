@@ -9,7 +9,8 @@
 // POST /api/recall（只读），返回它格式化好的文本。
 
 import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { join, dirname } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 const MC_BASE = 'http://127.0.0.1:3100'
 const MC_RECALL = MC_BASE + '/api/recall'
@@ -69,14 +70,38 @@ function readJsonl(file) {
   return out
 }
 
+// 账号 uid → 规范昵称。MC 是 1 对 1 的设计，入库没有身份字段，群聊只能靠正文前缀认人；
+// 同一个人换昵称就会被拆成多个实体。所以回填时把前缀统一成「规范昵称」。
+// 映射由 /root/DSH/bin/mc-uid-names.mjs 生成（从 chatlog 的 uid 与库里已有实体反推）。
+const UID_NAMES_FILE = join(dirname(fileURLToPath(import.meta.url)), '../../modules-data/mc-inject/uid-names.json')
+let uidNames = { mtimeMs: 0, map: {} }
+function loadUidNames() {
+  try {
+    const st = statSync(UID_NAMES_FILE)
+    if (st.mtimeMs === uidNames.mtimeMs) return uidNames.map
+    const raw = JSON.parse(readFileSync(UID_NAMES_FILE, 'utf8'))
+    const map = {}
+    for (const [uid, v] of Object.entries(raw || {})) {
+      const name = typeof v === 'string' ? v : v?.name
+      if (name) map[uid] = String(name)
+    }
+    uidNames = { mtimeMs: st.mtimeMs, map }
+  } catch { /* 没有映射文件就退回昵称 */ }
+  return uidNames.map
+}
+
 // 一条 chatlog 记录 → MC 的 /api/messages 报文
 function toPayload(rec, chatId, isGroup) {
   const who = String(rec.who || '')
   const isBot = who === 'bot'
   let content = String(rec.text ?? '').trim()
   if (!content) return null
-  // 群聊里把昵称拼进正文，MC 抽取时才分得清谁说的（与旧的独立桥同一约定）
-  if (isGroup && who && !isBot) content = `${who}：${content}`
+  // 群聊里把昵称拼进正文，MC 抽取时才分得清谁说的（与旧的独立桥同一约定）；
+  // 有 uid 映射时用规范昵称，避免同一个人在不同群的马甲被当成新实体。
+  if (isGroup && who && !isBot) {
+    const canon = rec.uid ? loadUidNames()[String(rec.uid)] : null
+    content = `${canon || who}：${content}`
+  }
   return {
     chat_id: chatId,
     sender: isBot ? 'ai' : 'user',
