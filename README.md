@@ -109,13 +109,13 @@ MC 的记忆是从**逐条消息**长出来的：Scribe 只提取「最小完整
 MC 是「一个人 ↔ 一个 bot」的 1 对 1 设计，`POST /api/messages` 没有身份字段，群聊只能靠正文里的「昵称：」前缀认人。同一个人在不同群换昵称（QQ 允许）就会被建成不同实体。本地适配放在这个模块里，不动 MC 的上游代码：
 
 - 映射文件 `modules-data/mc-inject/uid-names.json`：`{ "<uid>": { "name": "规范昵称", "src": "qq-nick", "entityId": 25, "aliases": ["…"], "merge": [] } }`，`src` 记录这个名字是哪来的（`qq-nick` / `entity` / `top-nick`）。
-- 由 `/root/DSH/bin/mc-uid-names.mjs` 生成，规范名按三档优先级取：
+- 由仓库里的 `scripts/mc-uid-names.mjs` 生成（`/root/DSH/bin/` 下是同名软链），规范名按三档优先级取：
   1. **QQ 昵称**——向 onebot 发 `get_stranger_info` 取 `data.nick`，跨群恒定，既不受好友备注也不受群名片影响（这才是「同一个人」的正解）；
   2. 库里已有实体——拿 chatlog 里出现过的昵称去 `entity_profiles` 的 `name`/`aliases` 精确匹配，再退一步用「实体名是昵称前缀」匹配（群昵称常带 `｜状态` / `(备注)` 尾巴；要求实体名 ≥2 字、尾巴以分隔符开头）；
   3. chatlog 里该账号出现最多的昵称，兜底用。
   同账号命中多个实体时取碎片最多的那个，其余列进 `merge`。
 - 定时刷新：`mc-uid-names.timer`（`OnCalendar=*-*-* 04:00:00`，`Persistent=true`）每天跑一次，改完写库不改代码。
 - 回填时 `toPayload()` 用 `rec.uid` 查这张表，命中就把前缀换成规范昵称，没命中仍用原昵称；映射文件按 mtime 热读，改完不用重载模块。
-- 已存在同一个人的多个实体，用 `/root/DSH/bin/mc-merge-entity.mjs --into <主实体> --from <败者>…` 合并（搬链接、改主属、并别名、败者置 archived，自动先备份）。
+- 已存在同一个人的多个实体，用 `scripts/mc-merge-entity.mjs --into <主实体> --from <败者>…` 合并（搬链接、改主属、并别名、败者置 archived，自动先备份）。两个脚本的坑记在 `scripts/README.md`。
 
 注意：`mc-merge-entity.mjs` 必须显式设 `process.env.DB_PATH` 再 require `database.js`，否则 `database.js:59` 的 `process.env.DB_PATH || 'sanctuary.db'` 会在当前目录新建一个空库。
