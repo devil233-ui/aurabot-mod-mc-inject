@@ -193,7 +193,7 @@ export default {
         if (data && data.success && Number(data.count) > 0) {
           const body = String(data.formatted || '').trim()
           if (body) {
-            text = '【你自己记着的事（记忆库检索，可能过时或记错，只当参考；和眼前聊天冲突时以聊天为准，别照抄原话）】\n'
+            text = '【你自己记着的事（记忆库检索仅为线索，与实证/当前聊天/人格卡等（详见骨架优先级啊）冲突时当场摊开提出，不得静默覆盖）】\n'
               + body.slice(0, Number(cfg.maxChars || 600))
           }
         }
