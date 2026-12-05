@@ -166,11 +166,15 @@ export default {
   ],
   setup(api) {
     const cache = new Map() // query → { at, text }
+    const cleanQuery = (s) => String(s || '')
+      .replace(/\[(?:图片|动画表情|表情|语音|视频|文件|转发聊天记录|合并转发|卡片|链接|小程序|音乐|位置|戳一戳|发来一条语音|发来一张图片)[^\]]*\]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
 
     const recall = async (query) => {
       const cfg = { ...api.defaults, ...(api.settings() || {}) }
       if (!isOn(cfg.enabled)) return ''
-      const q = String(query || '').trim()
+      const q = cleanQuery(query)
       if (q.length < Number(cfg.minChars || 6)) return ''
       const hit = cache.get(q)
       const ttl = Number(cfg.cacheSeconds || 60) * 1000
