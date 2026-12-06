@@ -153,7 +153,7 @@ function isAutonomyWorkspaceEvents(events) {
   }
   if (!hasAutonomyWake) return false
   if (/^QQ(?:\s|·|$)/i.test(title)) return false
-  return title.includes('工作间') || title.includes('自主意识')
+  return title.includes('小房间') || title.includes('工作间') || title.includes('自主意识')
 }
 
 function extractMessageText(content, { fallbackMedia = false } = {}) {
