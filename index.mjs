@@ -21,9 +21,9 @@ const MC_MESSAGES = MC_BASE + '/api/messages'
 const CHATLOG_DIR = '/root/.dsh/plugins-data/aurabot/chatlog'
 // MC 的库文件：读它的 chats 表，把「QQ 群 123」自动认成 group:123
 const MC_DB = '/opt/memory-constellations/sanctuary.db'
-// DSH 会话根目录与自主工作间写回前缀
+// DSH 会话根目录与无标题时的兜底前缀名
 const DSH_SESSIONS_DIR = '/root/.dsh/sessions'
-const AUTONOMY_PREFIX = '[网页工作间] '
+const FALLBACK_AUTONOMY_TITLE = '网页工作间'
 
 // 面板下拉的候选：模块加载时探一次（热重载会重探），探不到就只剩默认项
 function detectChatlogDirs() {
@@ -144,16 +144,16 @@ function decodeSessionZstd(buf) {
   return events
 }
 
-function isAutonomyWorkspaceEvents(events) {
+function inspectAutonomySession(events) {
   let title = ''
   let hasAutonomyWake = false
   for (const ev of events) {
     if (ev.type === 'session/title' && ev.data?.title) title = String(ev.data.title).trim()
     else if (ev.type === 'user/message' && ev.data?.source?.kind === 'plugin:dsh-autonomy') hasAutonomyWake = true
   }
-  if (!hasAutonomyWake) return false
-  if (/^QQ(?:\s|·|$)/i.test(title)) return false
-  return title.includes('小房间') || title.includes('工作间') || title.includes('自主意识')
+  if (!hasAutonomyWake || /^QQ(?:\s|·|$)/i.test(title)) return { isAutonomy: false, title }
+  const isAutonomy = title.includes('小房间') || title.includes('工作间') || title.includes('自主意识')
+  return { isAutonomy, title }
 }
 
 function extractMessageText(content, { fallbackMedia = false } = {}) {
@@ -169,17 +169,26 @@ function extractMessageText(content, { fallbackMedia = false } = {}) {
   return ''
 }
 
-// 只抽取自主工作间里主人通过网页发起（source.kind === 'user'）且已收尾（turn/end）的对话轮次；
-// 自主唤醒（plugin:dsh-autonomy）的自言自语全部跳过，同一轮内的 steer 插话合并进同一轮边界。
-function extractAutonomyWebTurns(events, lastSeq = 0) {
-  if (!isAutonomyWorkspaceEvents(events)) return { isAutonomy: false, turns: [] }
+// 从自主会话中增量抽取两类已收尾（turn/end）的轮次，动态使用当前会话标题作前缀：
+// - 网页人工轮（source.kind === 'user'）：抽取 user 原话与最终 ai 回复（同轮 steer 合并）；
+// - 自主唤醒轮（source.kind === 'plugin:dsh-autonomy'）：跳过系统唤醒提示词，只抽取收尾后的最终 ai 总结。
+function extractAutonomyTurns(events, { lastSeq = 0, wakeLastSeq = 0, includeWake = true } = {}) {
+  const { isAutonomy, title } = inspectAutonomySession(events)
+  if (!isAutonomy) return { isAutonomy: false, turns: [] }
+  const prefix = `[${title || FALLBACK_AUTONOMY_TITLE}] `
   const turns = []
+
   for (let i = 0; i < events.length; i++) {
     const ev = events[i]
-    if (ev.type !== 'user/message' || ev.data?.source?.kind !== 'user') continue
-    if (!Number.isFinite(Number(ev.seq)) || Number(ev.seq) <= lastSeq) continue
+    if (ev.type !== 'user/message') continue
+    const srcKind = ev.data?.source?.kind
+    const isWake = srcKind === 'plugin:dsh-autonomy'
+    if (srcKind !== 'user' && !(includeWake && isWake)) continue
 
-    const users = [ev]
+    const cursor = isWake ? wakeLastSeq : lastSeq
+    if (!Number.isFinite(Number(ev.seq)) || Number(ev.seq) <= cursor) continue
+
+    const users = isWake ? [] : [ev]
     let lastAsst = null
     let endSeq = 0
     let endIdx = -1
@@ -189,14 +198,17 @@ function extractAutonomyWebTurns(events, lastSeq = 0) {
       const e2 = events[j]
       if (e2.type === 'user/message') {
         const kind = e2.data?.source?.kind
-        if (kind === 'user') {
+        if (!isWake && kind === 'user') {
           if (Number(e2.seq) > lastSeq) users.push(e2)
           continue
         }
-        if (kind === 'plugin:dsh-autonomy') {
+        if (kind === 'user' || kind === 'plugin:dsh-autonomy') {
           interruptedAt = j
           break
         }
+      } else if (e2.type === 'turn/start') {
+        interruptedAt = j
+        break
       } else if (e2.type === 'assistant/message') {
         const txt = extractMessageText(e2.data?.message?.content)
         if (txt) lastAsst = { text: txt, t: e2.time || ev.time }
@@ -219,14 +231,17 @@ function extractAutonomyWebTurns(events, lastSeq = 0) {
     const msgs = []
     for (const u of users) {
       const ut = extractMessageText(u.data?.content, { fallbackMedia: true })
-      if (ut) msgs.push({ sender: 'user', content: AUTONOMY_PREFIX + ut, timestamp: fmtTime(u.time || lastAsst?.t || Date.now()) })
+      if (ut) msgs.push({ sender: 'user', content: prefix + ut, timestamp: fmtTime(u.time || lastAsst?.t || Date.now()) })
     }
     if (lastAsst?.text) {
-      msgs.push({ sender: 'ai', content: AUTONOMY_PREFIX + lastAsst.text, timestamp: fmtTime(lastAsst.t || users.at(-1).time || Date.now()) })
+      const fallbackTime = (users.at(-1) || ev).time || Date.now()
+      msgs.push({ sender: 'ai', content: prefix + lastAsst.text, timestamp: fmtTime(lastAsst.t || fallbackTime) })
     }
-    turns.push({ endSeq, msgs })
+    turns.push({ kind: isWake ? 'wake' : 'web', endSeq, msgs })
     i = endIdx
   }
+
+  turns.sort((a, b) => a.endSeq - b.endSeq)
   return { isAutonomy: true, turns }
 }
 
@@ -267,6 +282,7 @@ export default {
     tool: false,
     ingest: false,
     ingestAutonomy: true,
+    ingestAutonomyWake: true,
     ingestMinutes: 5,
     ingestBatch: 500,
     chatlogDir: '',
@@ -282,7 +298,8 @@ export default {
     { key: 'cacheSeconds', label: '同一句话缓存秒数', type: 'number', min: 0, max: 3600, step: 10, hint: '防止同一句被追问时重复请求' },
     { key: 'tool', label: '注册 recall_memory 工具', type: 'switch', hint: '关掉后只做每轮注入；合并召回（MC+本地）由 memory 模块提供，两个模块同名工具会被宿主判重名而丢弃后者' },
     { key: 'ingest', label: '回填聊天记录到记忆库', type: 'switch', hint: '接管原来独立脚本 aura-to-mc 的活。开了它就该停掉那个脚本的定时器，否则两边各写各的进度会重复入库' },
-    { key: 'ingestAutonomy', label: '同步工作间网页互动', type: 'switch', hint: '需同时开启「回填聊天记录到记忆库」：自动追踪自主意识工作间会话（换新会话自动跟进），只把你在网页里发的消息与她的最终回复带 [网页工作间] 前缀写进主人私聊记忆槽位，跳过自主自言自语' },
+    { key: 'ingestAutonomy', label: '同步小房间网页互动', type: 'switch', hint: '需同时开启「回填聊天记录到记忆库」：自动追踪自主会话（换新会话自动跟进），把你在网页里发的消息与她的最终回复带当前会话标题前缀写进主人私聊记忆槽位' },
+    { key: 'ingestAutonomyWake', label: '同步自主唤醒总结', type: 'switch', hint: '需同时开启上面两项：跳过系统唤醒提示词，只把她每次自主醒来收尾后的最终总结带当前会话标题前缀写进主人私聊记忆槽位' },
     { key: 'ingestMinutes', label: '回填间隔', type: 'select', options: [
       { value: 1, label: '1 分钟' },
       { value: 5, label: '5 分钟（默认）' },
@@ -509,22 +526,27 @@ export default {
         }
       }
 
-      // 自主工作间（仅网页人工互动）→ 主人私聊 MC 槽位（带 [网页工作间] 前缀）
+      // 自主小房间（网页人工互动 + 可选自主唤醒总结）→ 主人私聊 MC 槽位（动态使用当前会话标题作前缀）
       let autoSent = 0
-      if (isOn(cfg.ingestAutonomy) && sent < batch) {
+      const wantWeb = isOn(cfg.ingestAutonomy)
+      const wantWake = cfg.ingestAutonomyWake === undefined ? true : isOn(cfg.ingestAutonomyWake)
+      if (wantWeb && sent < batch) {
         const ownerQQ = String(api.config?.()?.ownerQQ || '').trim()
         const ownerChatId = (ownerQQ && map['private:' + ownerQQ]) || Object.entries(map).find(([k]) => k.startsWith('private:'))?.[1] || null
         if (ownerChatId) {
           for (const item of scanAutonomySessionFiles(DSH_SESSIONS_DIR)) {
             const prev = state.autonomy[item.sid]
-            if (prev && prev.mtimeMs === item.mtimeMs) continue
+            const needWakeInit = wantWake && prev?.isAutonomy && prev.wakeLastSeq === undefined && (Date.now() - item.mtimeMs < 24 * 3600 * 1000)
+            if (prev && prev.mtimeMs === item.mtimeMs && !needWakeInit) continue
             let events = null
             try { events = decodeSessionZstd(readFileSync(item.file)) } catch (error) {
               api.log.debug?.(`读取工作间日志失败（${item.sid}）：${error.message}`)
               continue
             }
-            const lastSeq = Number(prev?.lastSeq || 0)
-            const { isAutonomy, turns } = extractAutonomyWebTurns(events, lastSeq)
+            let webSeq = Number(prev?.lastSeq || 0)
+            let wakeSeq = prev?.wakeLastSeq !== undefined ? Number(prev.wakeLastSeq) : 0
+            const hasWakeCursor = prev?.wakeLastSeq !== undefined
+            const { isAutonomy, turns } = extractAutonomyTurns(events, { lastSeq: webSeq, wakeLastSeq: wakeSeq, includeWake: wantWake })
             if (!isAutonomy) {
               state.autonomy[item.sid] = { mtimeMs: item.mtimeMs, isAutonomy: false, lastSeq: 0 }
               continue
@@ -543,10 +565,16 @@ export default {
                 sent++
                 autoSent++
               }
-              state.autonomy[item.sid] = { mtimeMs: prev?.mtimeMs || 0, isAutonomy: true, lastSeq: turn.endSeq }
+              if (turn.kind === 'wake') wakeSeq = turn.endSeq
+              else webSeq = turn.endSeq
+              const recState = { mtimeMs: prev?.mtimeMs || 0, isAutonomy: true, lastSeq: webSeq }
+              if (wantWake || hasWakeCursor) recState.wakeLastSeq = wakeSeq
+              state.autonomy[item.sid] = recState
             }
             if (finishedFile) {
-              state.autonomy[item.sid] = { mtimeMs: item.mtimeMs, isAutonomy: true, lastSeq: state.autonomy[item.sid]?.lastSeq || lastSeq }
+              const recState = { mtimeMs: item.mtimeMs, isAutonomy: true, lastSeq: webSeq }
+              if (wantWake || hasWakeCursor) recState.wakeLastSeq = wakeSeq
+              state.autonomy[item.sid] = recState
             }
             if (sent >= batch) {
               saveState(state)
