@@ -22,6 +22,7 @@ Aurabot（DSH 的 QQ 插件 `dsh-aurabot-qq`）的「每轮记忆注入（MC）�
 | `cacheSeconds` | `60` | 同一句话的缓存时间 |
 | `tool` | `false` | 是否注册 `recall_memory` 工具；默认关，避免与 memory 模块的合并版重名 |
 | `ingest` | `false` | 回填开关，默认关（开着它就该停掉独立脚本的定时器） |
+| `ingestAutonomy` | `true` | 同步自主工作间网页互动（需同时开启 `ingest`）：只把主人网页发言与回复加 `[网页工作间] ` 前缀写进主人私聊槽位 |
 | `ingestMinutes` | `5` | 回填间隔，改了要重载模块才生效 |
 | `ingestBatch` | `500` | 每轮最多写多少条，首次补历史靠它分批 |
 | `chatlogDir` | 空 | 留空用 aurabot 默认的 chatlog 目录 |

@@ -11,6 +11,7 @@
 import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { zstdDecompressSync } from 'node:zlib'
 
 const MC_BASE = 'http://127.0.0.1:3100'
 const MC_RECALL = MC_BASE + '/api/recall'
@@ -20,6 +21,9 @@ const MC_MESSAGES = MC_BASE + '/api/messages'
 const CHATLOG_DIR = '/root/.dsh/plugins-data/aurabot/chatlog'
 // MC 的库文件：读它的 chats 表，把「QQ 群 123」自动认成 group:123
 const MC_DB = '/opt/memory-constellations/sanctuary.db'
+// DSH 会话根目录与自主工作间写回前缀
+const DSH_SESSIONS_DIR = '/root/.dsh/sessions'
+const AUTONOMY_PREFIX = '[网页工作间] '
 
 // 面板下拉的候选：模块加载时探一次（热重载会重探），探不到就只剩默认项
 function detectChatlogDirs() {
@@ -110,6 +114,143 @@ function toPayload(rec, chatId, isGroup) {
   }
 }
 
+const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd])
+
+function decodeSessionZstd(buf) {
+  const offsets = []
+  let idx = 0
+  while ((idx = buf.indexOf(ZSTD_MAGIC, idx)) !== -1) {
+    offsets.push(idx)
+    idx += 4
+  }
+  const events = []
+  for (let i = 0; i < offsets.length; i++) {
+    const start = offsets[i]
+    const end = i + 1 < offsets.length ? offsets[i + 1] : buf.length
+    const raw = buf.subarray(start, end)
+    for (const trim of [0, 4, 8, 12, 16]) {
+      if (raw.length <= trim) continue
+      try {
+        const text = zstdDecompressSync(raw.subarray(0, raw.length - trim)).toString('utf8')
+        for (const line of text.split('\n')) {
+          const s = line.trim()
+          if (!s) continue
+          try { events.push(JSON.parse(s)) } catch { /* 跳过损坏行 */ }
+        }
+        break
+      } catch { /* 帧尾可能带 framing 长度后缀，继续尝试裁剪 */ }
+    }
+  }
+  return events
+}
+
+function isAutonomyWorkspaceEvents(events) {
+  let title = ''
+  let hasAutonomyWake = false
+  for (const ev of events) {
+    if (ev.type === 'session/title' && ev.data?.title) title = String(ev.data.title).trim()
+    else if (ev.type === 'user/message' && ev.data?.source?.kind === 'plugin:dsh-autonomy') hasAutonomyWake = true
+  }
+  if (!hasAutonomyWake) return false
+  if (/^QQ(?:\s|·|$)/i.test(title)) return false
+  return title.includes('工作间') || title.includes('自主意识')
+}
+
+function extractMessageText(content, { fallbackMedia = false } = {}) {
+  if (typeof content === 'string') return content.trim()
+  if (!Array.isArray(content)) return ''
+  const text = content
+    .filter((c) => c && c.type === 'text' && typeof c.text === 'string')
+    .map((c) => c.text)
+    .join('\n')
+    .trim()
+  if (text) return text
+  if (fallbackMedia && content.some((c) => c && c.type && c.type !== 'text')) return '[图片]'
+  return ''
+}
+
+// 只抽取自主工作间里主人通过网页发起（source.kind === 'user'）且已收尾（turn/end）的对话轮次；
+// 自主唤醒（plugin:dsh-autonomy）的自言自语全部跳过，同一轮内的 steer 插话合并进同一轮边界。
+function extractAutonomyWebTurns(events, lastSeq = 0) {
+  if (!isAutonomyWorkspaceEvents(events)) return { isAutonomy: false, turns: [] }
+  const turns = []
+  for (let i = 0; i < events.length; i++) {
+    const ev = events[i]
+    if (ev.type !== 'user/message' || ev.data?.source?.kind !== 'user') continue
+    if (!Number.isFinite(Number(ev.seq)) || Number(ev.seq) <= lastSeq) continue
+
+    const users = [ev]
+    let lastAsst = null
+    let endSeq = 0
+    let endIdx = -1
+    let interruptedAt = -1
+
+    for (let j = i + 1; j < events.length; j++) {
+      const e2 = events[j]
+      if (e2.type === 'user/message') {
+        const kind = e2.data?.source?.kind
+        if (kind === 'user') {
+          if (Number(e2.seq) > lastSeq) users.push(e2)
+          continue
+        }
+        if (kind === 'plugin:dsh-autonomy') {
+          interruptedAt = j
+          break
+        }
+      } else if (e2.type === 'assistant/message') {
+        const txt = extractMessageText(e2.data?.message?.content)
+        if (txt) lastAsst = { text: txt, t: e2.time || ev.time }
+      } else if (e2.type === 'turn/end') {
+        endSeq = Number(e2.seq)
+        endIdx = j
+        break
+      }
+    }
+
+    if (endIdx === -1) {
+      if (interruptedAt !== -1) {
+        i = interruptedAt - 1
+        continue
+      }
+      // 尚未看到 turn/end，说明当前轮次可能还在跑；留待下一轮同步再采。
+      break
+    }
+
+    const msgs = []
+    for (const u of users) {
+      const ut = extractMessageText(u.data?.content, { fallbackMedia: true })
+      if (ut) msgs.push({ sender: 'user', content: AUTONOMY_PREFIX + ut, timestamp: fmtTime(u.time || lastAsst?.t || Date.now()) })
+    }
+    if (lastAsst?.text) {
+      msgs.push({ sender: 'ai', content: AUTONOMY_PREFIX + lastAsst.text, timestamp: fmtTime(lastAsst.t || users.at(-1).time || Date.now()) })
+    }
+    turns.push({ endSeq, msgs })
+    i = endIdx
+  }
+  return { isAutonomy: true, turns }
+}
+
+function scanAutonomySessionFiles(rootDir) {
+  const out = []
+  let workspaces = []
+  try { workspaces = readdirSync(rootDir, { withFileTypes: true }) } catch { return out }
+  for (const ws of workspaces) {
+    if (!ws.isDirectory()) continue
+    const wsDir = join(rootDir, ws.name)
+    let sessions = []
+    try { sessions = readdirSync(wsDir, { withFileTypes: true }) } catch { continue }
+    for (const sess of sessions) {
+      if (!sess.isDirectory() || !sess.name.startsWith('session-')) continue
+      const file = join(wsDir, sess.name, 'session.v4.jsonl.zstd')
+      try {
+        const st = statSync(file)
+        if (st.isFile()) out.push({ sid: sess.name, file, mtimeMs: st.mtimeMs })
+      } catch { /* 无会话日志文件 */ }
+    }
+  }
+  return out.sort((a, b) => a.mtimeMs - b.mtimeMs)
+}
+
 export default {
   id: 'mc-inject',
   name: '每轮记忆注入（MC）',
@@ -125,6 +266,7 @@ export default {
     cacheSeconds: 60,
     tool: false,
     ingest: false,
+    ingestAutonomy: true,
     ingestMinutes: 5,
     ingestBatch: 500,
     chatlogDir: '',
@@ -140,6 +282,7 @@ export default {
     { key: 'cacheSeconds', label: '同一句话缓存秒数', type: 'number', min: 0, max: 3600, step: 10, hint: '防止同一句被追问时重复请求' },
     { key: 'tool', label: '注册 recall_memory 工具', type: 'switch', hint: '关掉后只做每轮注入；合并召回（MC+本地）由 memory 模块提供，两个模块同名工具会被宿主判重名而丢弃后者' },
     { key: 'ingest', label: '回填聊天记录到记忆库', type: 'switch', hint: '接管原来独立脚本 aura-to-mc 的活。开了它就该停掉那个脚本的定时器，否则两边各写各的进度会重复入库' },
+    { key: 'ingestAutonomy', label: '同步工作间网页互动', type: 'switch', hint: '需同时开启「回填聊天记录到记忆库」：自动追踪自主意识工作间会话（换新会话自动跟进），只把你在网页里发的消息与她的最终回复带 [网页工作间] 前缀写进主人私聊记忆槽位，跳过自主自言自语' },
     { key: 'ingestMinutes', label: '回填间隔', type: 'select', options: [
       { value: 1, label: '1 分钟' },
       { value: 5, label: '5 分钟（默认）' },
@@ -264,11 +407,14 @@ export default {
     })()
 
     const readState = () => {
-      if (!stateFile) return { lastT: {} }
+      if (!stateFile) return { lastT: {}, autonomy: {} }
       try {
         const s = JSON.parse(readFileSync(stateFile, 'utf8'))
-        return { lastT: s?.lastT && typeof s.lastT === 'object' ? s.lastT : {} }
-      } catch { return { lastT: {} } }
+        return {
+          lastT: s?.lastT && typeof s.lastT === 'object' ? s.lastT : {},
+          autonomy: s?.autonomy && typeof s.autonomy === 'object' ? s.autonomy : {},
+        }
+      } catch { return { lastT: {}, autonomy: {} } }
     }
     const saveState = (s) => {
       if (!stateFile) return
@@ -306,6 +452,19 @@ export default {
       return map
     }
 
+    const postMcMessage = async (payload) => {
+      const res = await fetch(MC_MESSAGES, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload),
+      })
+      const body = await res.text()
+      let json = null
+      try { json = JSON.parse(body) } catch { /* 非 JSON */ }
+      // 302→/login 时 fetch 会跟到登录页并返回 200 HTML，必须确认真是 JSON 成功
+      if (!res.ok || !json || json.success !== true) throw new Error(`ingest ${res.status}: ${body.slice(0, 120)}`)
+    }
+
     const syncOnce = async () => {
       const cfg = { ...api.defaults, ...(api.settings() || {}) }
       if (!isOn(cfg.ingest)) return null
@@ -333,16 +492,7 @@ export default {
           const payload = toPayload(rec, chatId, key.startsWith('group:'))
           if (!payload) { skipped++; continue }
           try {
-            const res = await fetch(MC_MESSAGES, {
-              method: 'POST',
-              headers: { 'content-type': 'application/json' },
-              body: JSON.stringify(payload),
-            })
-            const body = await res.text()
-            let json = null
-            try { json = JSON.parse(body) } catch { /* 非 JSON */ }
-            // 302→/login 时 fetch 会跟到登录页并返回 200 HTML，必须确认真是 JSON 成功
-            if (!res.ok || !json || json.success !== true) throw new Error(`ingest ${res.status}: ${body.slice(0, 120)}`)
+            await postMcMessage(payload)
           } catch (error) {
             // 写不进去就把进度落盘再退出，别让一条坏消息把后面全堵死
             saveState(state)
@@ -358,9 +508,58 @@ export default {
           }
         }
       }
+
+      // 自主工作间（仅网页人工互动）→ 主人私聊 MC 槽位（带 [网页工作间] 前缀）
+      let autoSent = 0
+      if (isOn(cfg.ingestAutonomy) && sent < batch) {
+        const ownerQQ = String(api.config?.()?.ownerQQ || '').trim()
+        const ownerChatId = (ownerQQ && map['private:' + ownerQQ]) || Object.entries(map).find(([k]) => k.startsWith('private:'))?.[1] || null
+        if (ownerChatId) {
+          for (const item of scanAutonomySessionFiles(DSH_SESSIONS_DIR)) {
+            const prev = state.autonomy[item.sid]
+            if (prev && prev.mtimeMs === item.mtimeMs) continue
+            let events = null
+            try { events = decodeSessionZstd(readFileSync(item.file)) } catch (error) {
+              api.log.debug?.(`读取工作间日志失败（${item.sid}）：${error.message}`)
+              continue
+            }
+            const lastSeq = Number(prev?.lastSeq || 0)
+            const { isAutonomy, turns } = extractAutonomyWebTurns(events, lastSeq)
+            if (!isAutonomy) {
+              state.autonomy[item.sid] = { mtimeMs: item.mtimeMs, isAutonomy: false, lastSeq: 0 }
+              continue
+            }
+            let finishedFile = true
+            for (const turn of turns) {
+              if (sent >= batch) { finishedFile = false; break }
+              for (const msg of turn.msgs) {
+                try {
+                  await postMcMessage({ chat_id: ownerChatId, ...msg })
+                } catch (error) {
+                  saveState(state)
+                  api.log.warn?.(`工作间互动回填失败（${item.sid}）：${error.message}`)
+                  return { sent, autoSent, skipped, unknown, error: error.message }
+                }
+                sent++
+                autoSent++
+              }
+              state.autonomy[item.sid] = { mtimeMs: prev?.mtimeMs || 0, isAutonomy: true, lastSeq: turn.endSeq }
+            }
+            if (finishedFile) {
+              state.autonomy[item.sid] = { mtimeMs: item.mtimeMs, isAutonomy: true, lastSeq: state.autonomy[item.sid]?.lastSeq || lastSeq }
+            }
+            if (sent >= batch) {
+              saveState(state)
+              api.log.debug?.(`回填：本轮写满 ${sent} 条（工作间 ${autoSent} 条，还有待补，下一轮继续）`)
+              return { sent, autoSent, skipped, unknown, more: true }
+            }
+          }
+        }
+      }
+
       saveState(state)
-      if (sent || unknown) api.log.debug?.(`回填：写入 ${sent} 条，跳过 ${skipped} 条，未知会话 ${unknown} 条`)
-      return { sent, skipped, unknown }
+      if (sent || autoSent || unknown) api.log.debug?.(`回填：写入 ${sent} 条（含工作间 ${autoSent} 条），跳过 ${skipped} 条，未知会话 ${unknown} 条`)
+      return { sent, autoSent, skipped, unknown }
     }
 
     // 间隔在注册时定死：改了 ingestMinutes 要重载模块才生效（宿主会按配置重载）。
