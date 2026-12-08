@@ -23,7 +23,7 @@ const CHATLOG_DIR = '/root/.dsh/plugins-data/aurabot/chatlog'
 const MC_DB = '/opt/memory-constellations/sanctuary.db'
 // DSH 会话根目录与无标题时的兜底前缀名
 const DSH_SESSIONS_DIR = '/root/.dsh/sessions'
-const FALLBACK_AUTONOMY_TITLE = '网页工作间'
+const FALLBACK_AUTONOMY_TITLE = '小房间'
 
 // 面板下拉的候选：模块加载时探一次（热重载会重探），探不到就只剩默认项
 function detectChatlogDirs() {
@@ -540,7 +540,7 @@ export default {
             if (prev && prev.mtimeMs === item.mtimeMs && !needWakeInit) continue
             let events = null
             try { events = decodeSessionZstd(readFileSync(item.file)) } catch (error) {
-              api.log.debug?.(`读取工作间日志失败（${item.sid}）：${error.message}`)
+              api.log.debug?.(`读取小房间日志失败（${item.sid}）：${error.message}`)
               continue
             }
             let webSeq = Number(prev?.lastSeq || 0)
@@ -559,7 +559,7 @@ export default {
                   await postMcMessage({ chat_id: ownerChatId, ...msg })
                 } catch (error) {
                   saveState(state)
-                  api.log.warn?.(`工作间互动回填失败（${item.sid}）：${error.message}`)
+                  api.log.warn?.(`小房间互动回填失败（${item.sid}）：${error.message}`)
                   return { sent, autoSent, skipped, unknown, error: error.message }
                 }
                 sent++
@@ -578,7 +578,7 @@ export default {
             }
             if (sent >= batch) {
               saveState(state)
-              api.log.debug?.(`回填：本轮写满 ${sent} 条（工作间 ${autoSent} 条，还有待补，下一轮继续）`)
+              api.log.debug?.(`回填：本轮写满 ${sent} 条（小房间 ${autoSent} 条，还有待补，下一轮继续）`)
               return { sent, autoSent, skipped, unknown, more: true }
             }
           }
@@ -586,7 +586,7 @@ export default {
       }
 
       saveState(state)
-      if (sent || autoSent || unknown) api.log.debug?.(`回填：写入 ${sent} 条（含工作间 ${autoSent} 条），跳过 ${skipped} 条，未知会话 ${unknown} 条`)
+      if (sent || autoSent || unknown) api.log.debug?.(`回填：写入 ${sent} 条（含小房间 ${autoSent} 条），跳过 ${skipped} 条，未知会话 ${unknown} 条`)
       return { sent, autoSent, skipped, unknown }
     }
 
